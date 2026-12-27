@@ -1,6 +1,7 @@
 %{
 
 #include <string.h>
+#include "strbuf.h"
 #include "strutils.h"
 #include "logutils.h"
 #include "lex-state-stack.h"
@@ -30,6 +31,8 @@ extern int GetNextChar(char *b, int maxBuffer);
 extern void BeginToken(char *t);
 
 /* local functions */
+static t_strbuf *startComment(void);
+static int endComment(t_strbuf *comment, int token);
 static void enterState(int state, char *desc) {
     lex_state_push_stack(state, desc);
     BEGIN state;
@@ -67,12 +70,15 @@ static void clearAllState() {
 %x INDENTLIST SHTMLBLOCK SCRIPTBLOCK STYLEBLOCK SVGBLOCK
 %x TABLEROW LINKSTART LINKATTR ATTRSTART XEMSTART YEMSTART XSTRONGSTART YSTRONGSTART INDENTTABLEROW
 %x INDENTQUOTE QUOTESTART
+%x HTMLCOMMENT AFTERCOMMENT
 
     /* blankline ^[ ]{0,4}\r?\n */
 blankline ^[ \t]*\r?\n
 quoteblankline ^>[ ]{0,4}\r?\n
 
 %%
+    t_strbuf *comment;
+    int commentToken;
 
     /* special chars: "\[]^-?.*+|()$/{}%<> */
 
@@ -402,6 +408,40 @@ quoteblankline ^>[ ]{0,4}\r?\n
 ^#{1,6}                       { yylval.text = strdup(yytext); P("H"); return H; }
 ^>" "+#{1,6}                  { yylval.text = strdup(yytext); P("QUOTEH"); return QUOTEH; }
 
+    /* Keep Markdown inside comments literal, including blank lines and slide markers. */
+^[ ]{0,3}"<!--"                         {
+                                            commentToken = HTMLBLOCK;
+                                            comment = startComment();
+                                        }
+<INITIAL,QUOTESTART,TABLEROW,XEMSTART,YEMSTART,XSTRONGSTART,YSTRONGSTART>"<!--" {
+                                            commentToken = TEXT;
+                                            comment = startComment();
+                                        }
+<HTMLCOMMENT>"-->"                      {
+                                            strbuf_push(comment, yytext);
+                                            return endComment(comment, commentToken);
+                                        }
+<HTMLCOMMENT>.                          { strbuf_push(comment, yytext); }
+<HTMLCOMMENT>\r?\n                      {
+                                            /* An unclosed inline comment must not consume the next block. */
+                                            if (commentToken == TEXT) {
+                                                yyless(0);
+                                                return endComment(comment, TEXT);
+                                            }
+                                            yylineno++;
+                                            strbuf_push(comment, yytext);
+                                        }
+<HTMLCOMMENT><<EOF>>                    { return endComment(comment, commentToken); }
+
+    /* Supply the grammar's line break if a comment ends at EOF. */
+<AFTERCOMMENT>.|\n                      {
+                                            /* Rescan in the enclosing state, still mid-line after '-->'. */
+                                            yyless(0);
+                                            yy_set_bol(0);
+                                            restoreState();
+                                        }
+<AFTERCOMMENT,SHTMLBLOCK><<EOF>>        { restoreState(); return LINEBREAK; }
+
     /* block and functional html tags must be in one line and must start at first column */
 ^\<\/?(a|abbr|acronym|address|applet|area|article|aside|audio|b|base|basefont|bdi|bdo|big|blockquote|body|br|button|canvas|caption|center|cite|code|col|colgroup|command|datalist|dd|del|details|dir|div|dfn|dialog|dl|dt|em|embed|fieldset|figcaption|figure|font|footer|form|frame|frameset|h[1-6]|head|header|hr|html|i|iframe|img|input|ins|isindex|kbd|keygen|label|legend|li|link|map|mark|menu|menuitem|meta|meter|nav|noframes|noscript|object|ol|optgroup|option|output|p|param|pre|progress|q|rp|rt|ruby|s|samp|section|select|small|source|span|strike|strong|sub|summary|sup|table|tbody|td|textarea|tfoot|th|thead|time|title|tr|track|tt|u|ul|var|video|wbr|xmp)([" "\r\n][^>]*\/?\>|\/?\>)   { 
                                             yylval.text = strdup(yytext); 
@@ -561,6 +601,26 @@ quoteblankline ^>[ ]{0,4}\r?\n
 
 
 %%
+
+static t_strbuf *startComment(void) {
+    t_strbuf *comment = strbuf_create(256, 4096);
+    P("HTMLCOMMENT");
+    strbuf_push(comment, yytext);
+    enterState(HTMLCOMMENT, "HTMLCOMMENT");
+    return comment;
+}
+
+static int endComment(t_strbuf *comment, int token) {
+    restoreState();
+    if (token == HTMLBLOCK) {
+        enterState(SHTMLBLOCK, "SHTMLBLOCK");
+    } else {
+        enterState(AFTERCOMMENT, "AFTERCOMMENT");
+    }
+    yylval.text = comment->s;
+    free(comment);
+    return token;
+}
 
 int yywrap(){
     return 1;

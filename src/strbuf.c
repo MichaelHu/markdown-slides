@@ -46,7 +46,7 @@ void strbuf_push(t_strbuf *buf, const char *s){
         buf -> size = new_size;
     }
 
-    strcat(buf -> s, s);
+    memcpy(buf -> s + buf -> length, s, len + 1);
     buf -> length += len;
 }
 
